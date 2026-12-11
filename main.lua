@@ -1,0 +1,1134 @@
+-- Astra client | MM2 | phone build (new year)
+-- one file, no Drawing library, no keyboard needed. tap the round Astra button to open/hide the menu.
+local G = (getgenv and getgenv()) or _G
+if G.ASTRA_UNLOAD then pcall(G.ASTRA_UNLOAD) end
+
+local Players      = game:GetService("Players")
+local RunService   = game:GetService("RunService")
+local UIS          = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Lighting     = game:GetService("Lighting")
+local Stats        = game:GetService("Stats")
+local HttpService  = game:GetService("HttpService")
+local SoundService = game:GetService("SoundService")
+local LogService   = game:GetService("LogService")
+local LP = Players.LocalPlayer
+
+local ROOT do
+    local ok, h = pcall(function() return gethui and gethui() end)
+    ROOT = (ok and h) or LP:WaitForChild("PlayerGui")
+end
+
+local S = {alive = true, aimOn = false, aimHeld = false, lastShot = 0, lastGhost = 0, lastNoclip = 0,
+    ghost = setmetatable({}, {__mode = "k"}), mb = setmetatable({}, {__mode = "k"}), fly = false}
+local CONNS = {}
+local function keep(c) table.insert(CONNS, c) return c end
+
+local CFG = {
+    ESP = true, Box = true, Name = true, Role = true, Dist = true, Health = true,
+    Tracer = false, TracerFrom = "bottom", MaxDist = 800, Chams = false,
+    Aim = false, AimBone = "Head", AimMurderOnly = true, AimVis = true, ShowFov = true, AimFov = 140, AimSmooth = 4,
+    Pred = true, PredPing = true, PredMs = 0, SilentOffset = 0,
+    WallBang = false, MagicBullet = false, AutoShoot = false, AutoGun = false, TouchBtns = true,
+    Speed = false, SpeedVal = 32, Jump = false, JumpVal = 75, Noclip = false,
+    Fly = false, FlySpeed = 60, AntiFling = true,
+    Fullbright = false, TimeLock = false, TimeVal = 14, Snow = true,
+    MusicOn = true, MusicVol = 50, MusicId = "9038476117",
+}
+local DEFAULTS = {}
+for k, v in pairs(CFG) do DEFAULTS[k] = v end
+G.ASTRA_CFG = CFG
+
+local C = {
+    bg = Color3.fromRGB(214, 232, 252), card = Color3.fromRGB(255, 255, 255), line = Color3.fromRGB(150, 190, 235),
+    text = Color3.fromRGB(24, 42, 78), dim = Color3.fromRGB(95, 125, 165), on = Color3.fromRGB(226, 58, 74),
+    off = Color3.fromRGB(205, 222, 245), white = Color3.new(1, 1, 1),
+    murder = Color3.fromRGB(226, 58, 74), sheriff = Color3.fromRGB(86, 166, 255), inno = Color3.fromRGB(90, 205, 170),
+}
+local ROLECOL = {Murderer = C.murder, Sheriff = C.sheriff, Innocent = C.inno}
+local FONT, FONTB = Enum.Font.GothamMedium, Enum.Font.GothamBold
+
+local function new(cls, parent, props)
+    local o = Instance.new(cls)
+    for k, v in pairs(props or {}) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+local function round(o, r) return new("UICorner", o, {CornerRadius = UDim.new(0, r or 6)}) end
+local function tween(o, t, props) pcall(function() TweenService:Create(o, TweenInfo.new(t or 0.15), props):Play() end) end
+local function isPress(i) return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch end
+local function isMove(i) return i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch end
+
+local toast = function() end
+local refreshers = {}
+local function refreshAll() for _, f in ipairs(refreshers) do f() end end
+
+-- ===== on-screen error box (phones have no console) =====
+local errGui
+do
+    local lines, label = {}, nil
+    local listenUntil = os.clock() + 40
+    errGui = new("ScreenGui", nil, {Name = "astra_err", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 2001})
+    errGui.Parent = ROOT
+    keep(LogService.MessageOut:Connect(function(msg, kind)
+        if os.clock() > listenUntil or kind ~= Enum.MessageType.MessageError or #lines >= 3 then return end
+        table.insert(lines, string.sub(msg, 1, 220))
+        if not label then
+            label = new("TextButton", errGui, {
+                Size = UDim2.new(0.92, 0, 0, 120), Position = UDim2.new(0.04, 0, 0, 8),
+                BackgroundColor3 = Color3.fromRGB(120, 20, 30), BackgroundTransparency = 0.1, BorderSizePixel = 0,
+                TextColor3 = C.white, Font = Enum.Font.Code, TextSize = 12, TextWrapped = true,
+                TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, AutoButtonColor = false,
+            })
+            label.MouseButton1Click:Connect(function() label:Destroy(); label = nil; lines = {} end)
+        end
+        label.Text = "[Astra] error (tap to close):\n" .. table.concat(lines, "\n")
+    end))
+end
+
+-- ===== game helpers =====
+local function roleOf(plr)
+    local c, b = plr.Character, plr:FindFirstChildOfClass("Backpack")
+    if (c and c:FindFirstChild("Knife")) or (b and b:FindFirstChild("Knife")) then return "Murderer" end
+    if (c and c:FindFirstChild("Gun")) or (b and b:FindFirstChild("Gun")) then return "Sheriff" end
+    return "Innocent"
+end
+
+local pingCache, pingAt = 0.08, 0
+local function getPing()
+    local now = os.clock()
+    if now - pingAt < 0.5 then return pingCache end
+    pingAt = now
+    local ok, v = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+    pingCache = ok and (v / 1000) or 0.08
+    return pingCache
+end
+
+-- position history (about 0.2s) -> real velocity, not frame spikes
+local hist = {}
+keep(RunService.Heartbeat:Connect(function()
+    local now = os.clock()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP then
+            local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+            if r then
+                local h = hist[plr]
+                if not h then h = {}; hist[plr] = h end
+                table.insert(h, {t = now, p = r.Position})
+                while #h > 2 and now - h[1].t > 0.2 do table.remove(h, 1) end
+            end
+        end
+    end
+end))
+
+local function measuredVel(plr)
+    local h = hist[plr]
+    if not h or #h < 2 then return Vector3.zero end
+    local a, b = h[1], h[#h]
+    local dt = b.t - a.t
+    if dt < 0.03 then return Vector3.zero end
+    local d = b.p - a.p
+    local v = Vector3.new(d.X, 0, d.Z) / dt
+    if v.Magnitude > 60 then v = v.Unit * 60 end
+    return v
+end
+
+-- lead = (ping + extra ms) * horizontal velocity, clamped so a jump/teleport cannot throw the aim away
+local function leadOffset(plr, hum)
+    if not CFG.Pred then return Vector3.zero end
+    local v = measuredVel(plr)
+    if hum and hum.MoveDirection.Magnitude > 0 then
+        local walk = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z) * hum.WalkSpeed
+        v = v:Lerp(walk, 0.5)
+    end
+    local t = CFG.PredMs / 1000
+    if CFG.PredPing then t = t + getPing() end
+    local off = v * t
+    if off.Magnitude > 12 then off = off.Unit * 12 end
+    return off
+end
+
+local function findMurderer()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP and plr.Character and roleOf(plr) == "Murderer" then
+            local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+            local root = plr.Character:FindFirstChild("HumanoidRootPart")
+            if hum and hum.Health > 0 and root then return plr, root, hum end
+        end
+    end
+end
+
+local function findTarget(cam, vp)
+    local me = LP.Character
+    if not me then return nil end
+    local center = Vector2.new(vp.X / 2, vp.Y / 2)
+    local bestD, bestPos, bestPlr = CFG.AimFov, nil, nil
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {me}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local char = plr ~= LP and plr.Character
+        if char then
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            local part = char:FindFirstChild(CFG.AimBone) or char:FindFirstChild("HumanoidRootPart")
+            if hum and hum.Health > 0 and part and (not CFG.AimMurderOnly or roleOf(plr) == "Murderer") then
+                local aimPos = part.Position + leadOffset(plr, hum)
+                local sp = cam:WorldToViewportPoint(aimPos)
+                local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                if sp.Z > 0 and d < bestD then
+                    local visible = true
+                    if CFG.AimVis then
+                        local origin = cam.CFrame.Position
+                        local r = workspace:Raycast(origin, aimPos - origin, params)
+                        visible = (r == nil) or r.Instance:IsDescendantOf(char)
+                    end
+                    if visible then bestD, bestPos, bestPlr = d, aimPos, plr end
+                end
+            end
+        end
+    end
+    return bestPos, bestPlr
+end
+
+-- fire the gun remote at the murderer's lead point (camera untouched)
+local function shootNow(ignoreWalls, quiet)
+    local function say(m) if not quiet then toast(m) end end
+    if not S.alive or os.clock() - S.lastShot < 0.15 then return end
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (hum and hum.Health > 0) then return end
+    local plr, root, thum = findMurderer()
+    if not plr then say("no murderer found") return end
+    local gun = char:FindFirstChild("Gun")
+    if not gun then
+        local bp = LP:FindFirstChildOfClass("Backpack")
+        local g = bp and bp:FindFirstChild("Gun")
+        if not g then say("you have no gun") return end
+        hum:EquipTool(g)
+        local t0 = os.clock()
+        while not char:FindFirstChild("Gun") and os.clock() - t0 < 0.6 do task.wait() end
+        gun = char:FindFirstChild("Gun")
+        if not gun then return end
+    end
+    local remote = gun:FindFirstChild("Shoot") or (gun:FindFirstChild("Events") and gun.Events:FindFirstChild("Shoot"))
+    if not remote then say("gun remote not found") return end
+    local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm") or char:FindFirstChild("HumanoidRootPart")
+    local pos = root.Position + leadOffset(plr, thum) + thum.MoveDirection * CFG.SilentOffset
+    if not ignoreWalls then
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = {char}
+        local hit = workspace:Raycast(hand.Position, pos - hand.Position, params)
+        if hit and not hit.Instance:IsDescendantOf(plr.Character) then say("murderer is behind a wall") return end
+    end
+    S.lastShot = os.clock()
+    pcall(function() remote:FireServer(CFrame.new(hand.Position), CFrame.new(pos)) end)
+end
+S.shoot = function(ignoreWalls, quiet) task.spawn(shootNow, ignoreWalls, quiet) end
+
+-- magic bullet: turn off the gun's own client, any tap on the gun shoots the murderer
+local function mbScan()
+    for _, cont in ipairs({LP.Character, LP:FindFirstChildOfClass("Backpack")}) do
+        local g = cont and cont:FindFirstChild("Gun")
+        if g and g:IsA("Tool") then
+            local gc = g:FindFirstChild("GunClient")
+            if CFG.MagicBullet then
+                if gc and gc:IsA("LocalScript") and gc.Enabled then gc.Enabled = false; S.mb[gc] = true end
+                if not S.mb[g] then
+                    S.mb[g] = g.Activated:Connect(function()
+                        if CFG.MagicBullet then S.shoot(true) end
+                    end)
+                end
+            elseif gc and S.mb[gc] then
+                gc.Enabled = true; S.mb[gc] = nil
+            end
+        end
+    end
+end
+
+local function grabGun()
+    local drop = workspace:FindFirstChild("GunDrop", true)
+    local char = LP.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not (drop and drop:IsA("BasePart") and root) then return end
+    if char:FindFirstChild("Gun") or (LP:FindFirstChildOfClass("Backpack") and LP.Backpack:FindFirstChild("Gun")) then return end
+    if firetouchinterest then
+        firetouchinterest(root, drop, 0)
+        firetouchinterest(root, drop, 1)
+    else
+        local old = root.CFrame
+        root.CFrame = drop.CFrame + Vector3.new(0, 3, 0)
+        task.wait(0.15)
+        root.CFrame = old
+    end
+end
+
+task.spawn(function()
+    while S.alive do
+        task.wait(0.4)
+        pcall(mbScan)
+        if CFG.AutoGun then pcall(grabGun) end
+        if CFG.AutoShoot and roleOf(LP) == "Sheriff" and LP.Character and LP.Character:FindFirstChild("Gun") then
+            S.shoot(CFG.WallBang, true)
+        end
+    end
+end)
+
+-- ===== movement / defense / lighting =====
+local function killFly()
+    if S.flyBV then S.flyBV:Destroy(); S.flyBV = nil end
+    if S.flyBG then S.flyBG:Destroy(); S.flyBG = nil end
+    if S.fly then
+        local c = LP.Character
+        local h = c and c:FindFirstChildOfClass("Humanoid")
+        if h then h.PlatformStand = false end
+    end
+    S.fly = false
+end
+
+local function updateFly()
+    if S.flinging then return end
+    local char = LP.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (CFG.Fly and hrp and hum and hum.Health > 0) then
+        if S.fly then killFly() end
+        return
+    end
+    if not (S.flyBV and S.flyBV.Parent == hrp) then
+        killFly()
+        S.flyBV = new("BodyVelocity", hrp, {MaxForce = Vector3.new(1e6, 1e6, 1e6), Velocity = Vector3.zero})
+        S.flyBG = new("BodyGyro", hrp, {MaxTorque = Vector3.new(1e6, 1e6, 1e6), P = 1e4})
+    end
+    S.fly = true
+    hum.PlatformStand = true
+    local cam = workspace.CurrentCamera
+    local md = hum.MoveDirection -- thumbstick / wasd, world space
+    local dir = Vector3.zero
+    if md.Magnitude > 0.05 then
+        local v = cam.CFrame:VectorToObjectSpace(md)
+        dir = cam.CFrame.LookVector * (-v.Z) + cam.CFrame.RightVector * v.X
+    end
+    S.flyBV.Velocity = dir.Magnitude > 0.01 and dir.Unit * CFG.FlySpeed or Vector3.zero
+    S.flyBG.CFrame = cam.CFrame
+end
+
+local lightOrig = {
+    Brightness = Lighting.Brightness, ClockTime = Lighting.ClockTime,
+    GlobalShadows = Lighting.GlobalShadows, Ambient = Lighting.Ambient,
+}
+local speedOn, jumpOn, fbOn, tlOn = false, false, false, false
+
+keep(RunService.Heartbeat:Connect(function()
+    if not S.alive then return end
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        if CFG.Speed then hum.WalkSpeed = CFG.SpeedVal; speedOn = true
+        elseif speedOn then hum.WalkSpeed = 16; speedOn = false end
+        if CFG.Jump then hum.UseJumpPower = true; hum.JumpPower = CFG.JumpVal; jumpOn = true
+        elseif jumpOn then hum.JumpPower = 50; jumpOn = false end
+    end
+    if CFG.TimeLock then Lighting.ClockTime = CFG.TimeVal; tlOn = true
+    elseif tlOn then Lighting.ClockTime = lightOrig.ClockTime; tlOn = false end
+    if CFG.Fullbright then
+        Lighting.Brightness = 2; Lighting.ClockTime = 14
+        Lighting.GlobalShadows = false; Lighting.Ambient = C.white
+        fbOn = true
+    elseif fbOn then
+        Lighting.Brightness, Lighting.ClockTime = lightOrig.Brightness, lightOrig.ClockTime
+        Lighting.GlobalShadows, Lighting.Ambient = lightOrig.GlobalShadows, lightOrig.Ambient
+        fbOn = false
+    end
+    pcall(updateFly)
+end))
+
+local function ghostSet(on)
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP and plr.Character then
+            for _, p in ipairs(plr.Character:GetDescendants()) do
+                if p:IsA("BasePart") then
+                    if on then
+                        if S.ghost[p] == nil then S.ghost[p] = p.CanCollide end
+                        p.CanCollide = false
+                    elseif S.ghost[p] ~= nil then
+                        p.CanCollide = S.ghost[p]; S.ghost[p] = nil
+                    end
+                end
+            end
+        end
+    end
+end
+
+keep(RunService.Stepped:Connect(function()
+    if not S.alive then return end
+    local now = os.clock()
+    local char = LP.Character
+    if CFG.Noclip and char and not S.flinging and now - S.lastNoclip > 0.1 then
+        S.lastNoclip = now
+        for _, p in ipairs(char:GetDescendants()) do
+            if p:IsA("BasePart") then p.CanCollide = false end
+        end
+    end
+    if now - S.lastGhost > 0.15 then
+        S.lastGhost = now
+        if S.flinging then
+            -- anti fling is paused while our own fling runs
+        elseif CFG.AntiFling then
+            ghostSet(true)
+            if char then
+                for _, p in ipairs(char:GetDescendants()) do
+                    if p:IsA("BasePart") and not p.Anchored then
+                        if p.AssemblyLinearVelocity.Magnitude > 150 then p.AssemblyLinearVelocity = Vector3.zero end
+                        if p.AssemblyAngularVelocity.Magnitude > 150 then p.AssemblyAngularVelocity = Vector3.zero end
+                    end
+                end
+            end
+        elseif next(S.ghost) then
+            ghostSet(false)
+        end
+    end
+end))
+
+local function tpTo(cf)
+    local c = LP.Character
+    local r = c and c:FindFirstChild("HumanoidRootPart")
+    if r then r.CFrame = cf end
+end
+local function tpToGunDrop()
+    local drop = workspace:FindFirstChild("GunDrop", true)
+    if not (drop and drop:IsA("BasePart")) then toast("no gun drop on the map") return end
+    tpTo(drop.CFrame + Vector3.new(0, 4, 0))
+end
+local function tpToMap()
+    local best, bestN = nil, 0
+    for _, m in ipairs(workspace:GetChildren()) do
+        if m:IsA("Model") and not Players:GetPlayerFromCharacter(m) and not m:FindFirstChildOfClass("Humanoid") then
+            local n = #m:GetDescendants()
+            if n > bestN then best, bestN = m, n end
+        end
+    end
+    if not best then toast("map not found") return end
+    local cf, size = best:GetBoundingBox()
+    tpTo(CFrame.new(cf.Position + Vector3.new(0, size.Y / 2 + 5, 0)))
+end
+
+-- ===== fling: spin into the target, then go back home. anti fling / noclip / fly pause while it runs =====
+local function nearestPlayer()
+    local r = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+    if not r then return nil end
+    local best, bestD = nil, math.huge
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local c = plr ~= LP and plr.Character
+        local tr = c and c:FindFirstChild("HumanoidRootPart")
+        local th = c and c:FindFirstChildOfClass("Humanoid")
+        if tr and th and th.Health > 0 then
+            local d = (tr.Position - r.Position).Magnitude
+            if d < bestD then best, bestD = plr, d end
+        end
+    end
+    return best
+end
+local function pickByRole(role)
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP and plr.Character and roleOf(plr) == role then
+            local h = plr.Character:FindFirstChildOfClass("Humanoid")
+            if h and h.Health > 0 and plr.Character:FindFirstChild("HumanoidRootPart") then return plr end
+        end
+    end
+    return nil
+end
+local function flingPlayer(plr)
+    if S.flinging then toast("fling is already running") return end
+    if not (plr and plr.Character) then toast("no target for fling") return end
+    local char = LP.Character
+    local r = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local tr = plr.Character:FindFirstChild("HumanoidRootPart")
+    if not (r and hum and hum.Health > 0 and tr) then toast("no target for fling") return end
+    S.flinging = true
+    killFly()
+    ghostSet(false) -- anti fling makes other players non-collidable, the throw would never land
+    local home = r.CFrame
+    toast("flinging " .. plr.Name)
+    task.spawn(function()
+        local t0 = os.clock()
+        while S.alive and os.clock() - t0 < 1.6 and tr.Parent and r.Parent and hum.Health > 0 do
+            r.CanCollide = true
+            r.CFrame = tr.CFrame
+            r.AssemblyAngularVelocity = Vector3.new(0, 5000, 0)
+            r.AssemblyLinearVelocity = Vector3.new(math.random(-150, 150), 450, math.random(-150, 150))
+            RunService.Heartbeat:Wait()
+        end
+        for _ = 1, 2 do
+            if r.Parent then
+                r.AssemblyAngularVelocity = Vector3.zero
+                r.AssemblyLinearVelocity = Vector3.zero
+                r.CFrame = home
+            end
+            RunService.Heartbeat:Wait()
+        end
+        S.flinging = false
+    end)
+end
+
+-- ===== esp (Frames, no Drawing library) =====
+local espGui = new("ScreenGui", nil, {Name = "astra_esp", ResetOnSpawn = false, IgnoreGuiInset = true,
+    DisplayOrder = 50, ZIndexBehavior = Enum.ZIndexBehavior.Sibling})
+espGui.Parent = ROOT
+local esp, chams = {}, {}
+
+local function buildEsp(plr)
+    local t = {}
+    t.box = new("Frame", espGui, {BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false})
+    t.stroke = new("UIStroke", t.box, {Thickness = 1.5, ApplyStrokeMode = Enum.ApplyStrokeMode.Border})
+    local function text(size)
+        return new("TextLabel", espGui, {Size = UDim2.fromOffset(140, 14), BackgroundTransparency = 1, Font = FONTB,
+            TextSize = size, TextColor3 = C.white, TextStrokeTransparency = 0.4, Visible = false})
+    end
+    t.name, t.role, t.dist = text(12), text(11), text(11)
+    t.hpBack = new("Frame", espGui, {BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.4, BorderSizePixel = 0, Visible = false})
+    t.hp = new("Frame", t.hpBack, {AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1),
+        Size = UDim2.fromScale(1, 1), BorderSizePixel = 0})
+    t.tracer = new("Frame", espGui, {AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0, Visible = false})
+    esp[plr] = t
+    return t
+end
+local function hideEsp(t)
+    for _, k in ipairs({"box", "name", "role", "dist", "hpBack", "tracer"}) do t[k].Visible = false end
+end
+local function removeEsp(plr)
+    local t = esp[plr]
+    if t then
+        for _, k in ipairs({"box", "name", "role", "dist", "hpBack", "tracer"}) do t[k]:Destroy() end
+        esp[plr] = nil
+    end
+    if chams[plr] then chams[plr]:Destroy(); chams[plr] = nil end
+    hist[plr] = nil
+end
+keep(Players.PlayerRemoving:Connect(removeEsp))
+
+local function updateEsp(plr, cam, vp, role, col)
+    local t = esp[plr] or buildEsp(plr)
+    local char = plr.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local head = char and char:FindFirstChild("Head")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (CFG.ESP and hrp and head and hum and hum.Health > 0) then hideEsp(t) return end
+    local dist = (cam.CFrame.Position - hrp.Position).Magnitude
+    if dist > CFG.MaxDist then hideEsp(t) return end
+    local top = cam:WorldToViewportPoint(head.Position + Vector3.new(0, 0.7, 0))
+    local bot = cam:WorldToViewportPoint(hrp.Position - Vector3.new(0, 3.1, 0))
+    local mid = cam:WorldToViewportPoint(hrp.Position)
+    if top.Z <= 0 or bot.Z <= 0 then hideEsp(t) return end
+    local h = bot.Y - top.Y
+    if h < 4 then hideEsp(t) return end
+    local w, cx = h * 0.55, mid.X
+    local tr = math.clamp(dist / CFG.MaxDist, 0, 1) * 0.55
+
+    t.box.Visible = CFG.Box
+    t.box.Position, t.box.Size = UDim2.fromOffset(cx - w / 2, top.Y), UDim2.fromOffset(w, h)
+    t.stroke.Color, t.stroke.Transparency = col, tr
+
+    t.name.Visible = CFG.Name
+    t.name.Text = plr.Name
+    t.name.Position, t.name.TextTransparency = UDim2.fromOffset(cx - 70, top.Y - 28), tr
+    t.role.Visible = CFG.Role
+    t.role.Text = string.upper(role)
+    t.role.Position, t.role.TextColor3, t.role.TextTransparency = UDim2.fromOffset(cx - 70, top.Y - 15), col, tr
+    t.dist.Visible = CFG.Dist
+    t.dist.Text = math.floor(dist) .. "m"
+    t.dist.Position, t.dist.TextTransparency = UDim2.fromOffset(cx - 70, bot.Y + 2), tr
+
+    local pct = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+    t.hpBack.Visible = CFG.Health
+    t.hpBack.Position, t.hpBack.Size = UDim2.fromOffset(cx - w / 2 - 6, top.Y), UDim2.fromOffset(3, h)
+    t.hp.Size = UDim2.fromScale(1, pct)
+    t.hp.BackgroundColor3 = Color3.fromHSV(pct * 0.33, 1, 1)
+
+    t.tracer.Visible = CFG.Tracer and mid.Z > 0
+    if t.tracer.Visible then
+        local from = CFG.TracerFrom == "center" and Vector2.new(vp.X / 2, vp.Y / 2) or Vector2.new(vp.X / 2, vp.Y)
+        local to = Vector2.new(mid.X, mid.Y)
+        local d = to - from
+        t.tracer.Position = UDim2.fromOffset((from.X + to.X) / 2, (from.Y + to.Y) / 2)
+        t.tracer.Size = UDim2.fromOffset(d.Magnitude, 1)
+        t.tracer.Rotation = math.deg(math.atan2(d.Y, d.X))
+        t.tracer.BackgroundColor3, t.tracer.BackgroundTransparency = Color3.fromRGB(255, 214, 120), tr
+    end
+end
+
+local function updateChams(plr, col)
+    local char = plr.Character
+    local h = chams[plr]
+    if not (CFG.Chams and char) then
+        if h then h:Destroy(); chams[plr] = nil end
+        return
+    end
+    if not h or h.Parent ~= char then
+        if h then h:Destroy() end
+        h = new("Highlight", char, {DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, FillTransparency = 0.6, OutlineTransparency = 0})
+        chams[plr] = h
+    end
+    h.FillColor, h.OutlineColor = col, col
+end
+
+-- ===== main gui (glass) =====
+local gui = new("ScreenGui", nil, {Name = "astra_client", ResetOnSpawn = false, IgnoreGuiInset = true,
+    DisplayOrder = 100, ZIndexBehavior = Enum.ZIndexBehavior.Sibling})
+gui.Parent = ROOT
+
+local snow = new("Frame", gui, {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 0})
+
+toast = function(msg)
+    local t = new("TextLabel", gui, {
+        AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -16), Size = UDim2.fromOffset(280, 30),
+        BackgroundColor3 = C.card, BackgroundTransparency = 0.15, BorderSizePixel = 0, Text = msg,
+        Font = FONT, TextSize = 13, TextColor3 = C.text, ZIndex = 100,
+    })
+    round(t, 10)
+    task.delay(2.5, function()
+        tween(t, 0.4, {TextTransparency = 1, BackgroundTransparency = 1})
+        task.wait(0.45)
+        t:Destroy()
+    end)
+end
+
+local blur = new("BlurEffect", Lighting, {Name = "Astra_Blur", Size = 0})
+
+local W, H = 520, 300
+local main = new("Frame", gui, {
+    AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(W, H),
+    BackgroundColor3 = C.bg, BackgroundTransparency = 0.28, BorderSizePixel = 0, Active = true, ClipsDescendants = true,
+})
+round(main, 16)
+new("UIStroke", main, {Color = C.white, Thickness = 1.5, Transparency = 0.35})
+new("UIGradient", main, {
+    Rotation = 115,
+    Color = ColorSequence.new(C.white, Color3.fromRGB(190, 215, 245)),
+    Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 0.12)}),
+})
+local fit = new("UIScale", main, {Scale = 1})
+local function refit()
+    local vp = gui.AbsoluteSize
+    fit.Scale = math.clamp(math.min((vp.X - 16) / W, (vp.Y - 16) / H), 0.4, 1)
+end
+refit()
+keep(gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(refit))
+
+local sheen = new("Frame", main, {Size = UDim2.new(1, 0, 0, 70), BackgroundColor3 = C.white, BorderSizePixel = 0, ZIndex = 0})
+round(sheen, 16)
+new("UIGradient", sheen, {Rotation = 90, Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 0.78), NumberSequenceKeypoint.new(1, 1)})})
+
+local function setMenu(v)
+    main.Visible = v
+    tween(blur, 0.3, {Size = v and 16 or 0})
+end
+
+-- sidebar
+local side = new("Frame", main, {Size = UDim2.new(0, 112, 1, 0), BackgroundColor3 = C.white, BackgroundTransparency = 0.7, BorderSizePixel = 0})
+new("TextLabel", side, {Position = UDim2.fromOffset(0, 10), Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1,
+    Text = "Astra", Font = FONTB, TextSize = 24, TextColor3 = C.on})
+new("TextLabel", side, {Position = UDim2.fromOffset(0, 40), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1,
+    Text = "client | new year 2027", Font = FONT, TextSize = 10, TextColor3 = C.dim})
+
+-- header (drag the window by it) + close
+local head = new("Frame", main, {Position = UDim2.fromOffset(112, 0), Size = UDim2.new(1, -112, 0, 40), BackgroundTransparency = 1, Active = true})
+local pageTitle = new("TextLabel", head, {Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -60, 1, 0), BackgroundTransparency = 1,
+    Text = "game", Font = FONTB, TextSize = 14, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left})
+local closeBtn = new("TextButton", head, {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0),
+    Size = UDim2.fromOffset(30, 26), BackgroundColor3 = C.off, BackgroundTransparency = 0.3, BorderSizePixel = 0,
+    Text = "X", Font = FONTB, TextSize = 13, TextColor3 = C.text, AutoButtonColor = false})
+round(closeBtn, 8)
+closeBtn.MouseButton1Click:Connect(function() setMenu(false) end)
+new("Frame", main, {Position = UDim2.fromOffset(112, 40), Size = UDim2.new(1, -112, 0, 1), BackgroundColor3 = C.line, BackgroundTransparency = 0.4, BorderSizePixel = 0})
+do
+    local dragging, startIn, startPos
+    head.InputBegan:Connect(function(i)
+        if isPress(i) then dragging, startIn, startPos = true, i.Position, main.Position end
+    end)
+    keep(UIS.InputChanged:Connect(function(i)
+        if dragging and isMove(i) then
+            local d = (i.Position - startIn) / fit.Scale
+            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+    keep(UIS.InputEnded:Connect(function(i) if isPress(i) then dragging = false end end))
+end
+
+local body = new("Frame", main, {Position = UDim2.fromOffset(112, 41), Size = UDim2.new(1, -112, 1, -41), BackgroundTransparency = 1})
+
+-- tap = action, drag = move (used by the round Astra button and the on-screen action buttons)
+local function tapDrag(btn, onTap)
+    local dragging, moved, startIn, startPos = false, false, nil, nil
+    btn.InputBegan:Connect(function(i)
+        if isPress(i) then dragging, moved, startIn, startPos = true, false, i.Position, btn.Position end
+    end)
+    keep(UIS.InputChanged:Connect(function(i)
+        if dragging and isMove(i) then
+            local d = i.Position - startIn
+            if moved or d.Magnitude > 8 then
+                moved = true
+                btn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end
+    end))
+    keep(UIS.InputEnded:Connect(function(i)
+        if dragging and isPress(i) then
+            dragging = false
+            if not moved then onTap() end
+        end
+    end))
+end
+
+local function circleBtn(text, pos, size)
+    local b = new("TextButton", gui, {Position = pos, Size = UDim2.fromOffset(size, size), BackgroundColor3 = C.card,
+        BackgroundTransparency = 0.2, BorderSizePixel = 0, Text = text, Font = FONTB, TextSize = 11,
+        TextColor3 = C.on, AutoButtonColor = false, ZIndex = 60})
+    new("UICorner", b, {CornerRadius = UDim.new(1, 0)})
+    new("UIStroke", b, {Color = C.white, Thickness = 1, Transparency = 0.2})
+    return b
+end
+
+local openBtn = circleBtn("Astra", UDim2.new(0, 14, 0.5, -23), 46)
+tapDrag(openBtn, function() setMenu(not main.Visible) end)
+
+-- ===== widgets =====
+local order = 0
+local function nxt() order = order + 1 return order end
+
+local function rowFrame(page, h)
+    local f = new("Frame", page, {Size = UDim2.new(1, 0, 0, h), BackgroundColor3 = C.card, BackgroundTransparency = 0.5,
+        BorderSizePixel = 0, LayoutOrder = nxt()})
+    round(f, 8)
+    return f
+end
+local function rowLabel(parent, text, props)
+    local p = {Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -64, 1, 0), BackgroundTransparency = 1, Text = text,
+        Font = FONT, TextSize = 13, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}
+    for k, v in pairs(props or {}) do p[k] = v end
+    return new("TextLabel", parent, p)
+end
+local function section(page, text)
+    new("TextLabel", page, {Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, Text = string.upper(text), Font = FONTB,
+        TextSize = 11, TextColor3 = C.dim, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nxt()})
+end
+
+local function toggle(page, label, key, cb)
+    local r = rowFrame(page, 34)
+    rowLabel(r, label)
+    local sw = new("Frame", r, {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0), Size = UDim2.fromOffset(38, 20),
+        BackgroundColor3 = C.off, BorderSizePixel = 0})
+    round(sw, 10)
+    local knob = new("Frame", sw, {Size = UDim2.fromOffset(16, 16), Position = UDim2.fromOffset(2, 2), BackgroundColor3 = C.white, BorderSizePixel = 0})
+    round(knob, 8)
+    local hit = new("TextButton", r, {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", ZIndex = 2})
+    local function paint()
+        local on = CFG[key] == true
+        tween(sw, 0.15, {BackgroundColor3 = on and C.on or C.off})
+        tween(knob, 0.15, {Position = on and UDim2.fromOffset(20, 2) or UDim2.fromOffset(2, 2)})
+    end
+    hit.MouseButton1Click:Connect(function()
+        CFG[key] = not CFG[key]
+        paint()
+        if cb then
+            local ok, err = pcall(cb, CFG[key])
+            if not ok then warn("[Astra] " .. label .. ": " .. tostring(err)) end
+        end
+    end)
+    table.insert(refreshers, paint)
+    paint()
+end
+
+local function slider(page, label, key, min, max, step, fmt)
+    local r = rowFrame(page, 46)
+    rowLabel(r, label, {Position = UDim2.fromOffset(10, 2), Size = UDim2.new(1, -90, 0, 22)})
+    local val = rowLabel(r, "", {Position = UDim2.new(1, -90, 0, 2), Size = UDim2.fromOffset(80, 22), TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = C.dim})
+    local bar = new("Frame", r, {Position = UDim2.fromOffset(10, 31), Size = UDim2.new(1, -20, 0, 6), BackgroundColor3 = C.off, BorderSizePixel = 0})
+    round(bar, 3)
+    local fill = new("Frame", bar, {Size = UDim2.fromScale(0, 1), BackgroundColor3 = C.on, BorderSizePixel = 0})
+    round(fill, 3)
+    local hit = new("TextButton", r, {Position = UDim2.fromOffset(0, 22), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "", ZIndex = 2})
+    local function paint()
+        local v = CFG[key]
+        fill.Size = UDim2.fromScale(math.clamp((v - min) / (max - min), 0, 1), 1)
+        val.Text = fmt and fmt(v) or tostring(v)
+    end
+    local function setX(x)
+        local pct = math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
+        CFG[key] = math.clamp(min + math.floor((max - min) * pct / step + 0.5) * step, min, max)
+        paint()
+    end
+    local drag = false
+    hit.InputBegan:Connect(function(i)
+        if isPress(i) then drag = true; page.ScrollingEnabled = false; setX(i.Position.X) end
+    end)
+    keep(UIS.InputChanged:Connect(function(i) if drag and isMove(i) then setX(i.Position.X) end end))
+    keep(UIS.InputEnded:Connect(function(i)
+        if drag and isPress(i) then drag = false; page.ScrollingEnabled = true end
+    end))
+    table.insert(refreshers, paint)
+    paint()
+end
+
+local function cycle(page, label, key, opts)
+    local r = rowFrame(page, 34)
+    rowLabel(r, label, {Size = UDim2.new(0.6, 0, 1, 0)})
+    local val = rowLabel(r, "", {Position = UDim2.new(0.6, 0, 0, 0), Size = UDim2.new(0.4, -10, 1, 0), TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = C.on, Font = FONTB})
+    local hit = new("TextButton", r, {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", ZIndex = 2})
+    local function paint() val.Text = tostring(CFG[key]) end
+    hit.MouseButton1Click:Connect(function()
+        local i = table.find(opts, CFG[key]) or 1
+        CFG[key] = opts[i % #opts + 1]
+        paint()
+    end)
+    table.insert(refreshers, paint)
+    paint()
+end
+
+local function button(page, text, fn)
+    local b = new("TextButton", page, {Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = C.card, BackgroundTransparency = 0.35,
+        BorderSizePixel = 0, Text = text, Font = FONTB, TextSize = 13, TextColor3 = C.text, AutoButtonColor = false, LayoutOrder = nxt()})
+    round(b, 8)
+    b.MouseButton1Click:Connect(function()
+        tween(b, 0.1, {BackgroundTransparency = 0.1})
+        task.delay(0.12, function() tween(b, 0.2, {BackgroundTransparency = 0.35}) end)
+        local ok, err = pcall(fn)
+        if not ok then warn("[Astra] " .. text .. ": " .. tostring(err)) end
+    end)
+end
+
+local function textInput(page, label, key)
+    local r = rowFrame(page, 58)
+    rowLabel(r, label, {Position = UDim2.fromOffset(10, 2), Size = UDim2.new(1, -20, 0, 22)})
+    local box = new("TextBox", r, {Position = UDim2.fromOffset(10, 26), Size = UDim2.new(1, -20, 0, 26), BackgroundColor3 = C.off,
+        BackgroundTransparency = 0.3, BorderSizePixel = 0, Font = FONT, TextSize = 13, TextColor3 = C.text,
+        Text = tostring(CFG[key]), ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left})
+    round(box, 6)
+    new("UIPadding", box, {PaddingLeft = UDim.new(0, 8)})
+    box.FocusLost:Connect(function() CFG[key] = box.Text end)
+    table.insert(refreshers, function() box.Text = tostring(CFG[key]) end)
+end
+
+local pages, tabs = {}, {}
+local function newPage(name)
+    local p = new("ScrollingFrame", body, {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false,
+        ScrollBarThickness = 3, ScrollBarImageColor3 = C.line, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y})
+    new("UIListLayout", p, {Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder})
+    new("UIPadding", p, {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8)})
+    pages[name] = p
+    return p
+end
+local function selectPage(name)
+    for k, p in pairs(pages) do p.Visible = (k == name) end
+    for k, b in pairs(tabs) do
+        tween(b.bar, 0.2, {BackgroundTransparency = (k == name) and 0 or 1})
+        tween(b.lbl, 0.2, {TextColor3 = (k == name) and C.on or C.dim})
+    end
+    pageTitle.Text = name
+end
+for i, name in ipairs({"game", "visuals", "player", "misc"}) do
+    local b = new("TextButton", side, {Position = UDim2.fromOffset(0, 70 + (i - 1) * 42), Size = UDim2.new(1, 0, 0, 38),
+        BackgroundTransparency = 1, Text = "", AutoButtonColor = false})
+    local bar = new("Frame", b, {Position = UDim2.fromOffset(0, 8), Size = UDim2.fromOffset(3, 22), BackgroundColor3 = C.on, BackgroundTransparency = 1, BorderSizePixel = 0})
+    local lbl = new("TextLabel", b, {Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -18, 1, 0), BackgroundTransparency = 1,
+        Text = name, Font = FONTB, TextSize = 14, TextColor3 = C.dim, TextXAlignment = Enum.TextXAlignment.Left})
+    tabs[name] = {bar = bar, lbl = lbl}
+    b.MouseButton1Click:Connect(function() selectPage(name) end)
+    newPage(name)
+end
+
+-- ===== pages =====
+do
+    local p = pages.game
+    section(p, "sheriff")
+    toggle(p, "aimbot (use the AIM button)", "Aim")
+    toggle(p, "murderer only", "AimMurderOnly")
+    toggle(p, "visibility check", "AimVis")
+    cycle(p, "aim bone", "AimBone", {"Head", "HumanoidRootPart"})
+    toggle(p, "show fov circle", "ShowFov")
+    slider(p, "fov", "AimFov", 20, 400, 5, function(v) return v .. "px" end)
+    slider(p, "smoothing", "AimSmooth", 1, 20, 1, function(v) return v == 1 and "instant" or tostring(v) end)
+    section(p, "silent aim")
+    button(p, "silent shot (camera stays)", function() S.shoot(CFG.WallBang) end)
+    slider(p, "silent forward push", "SilentOffset", 0, 10, 0.1, function(v) return string.format("%.1f", v) .. "st" end)
+    toggle(p, "shots ignore walls", "WallBang")
+    toggle(p, "magic bullet (gun tap hits murderer)", "MagicBullet")
+    toggle(p, "auto shoot (sheriff)", "AutoShoot")
+    toggle(p, "grab gun automatically", "AutoGun")
+    section(p, "prediction")
+    toggle(p, "lead the target", "Pred")
+    toggle(p, "add ping to lead", "PredPing")
+    slider(p, "extra lead", "PredMs", 0, 200, 5, function(v) return v .. "ms" end)
+    section(p, "touch")
+    toggle(p, "on-screen AIM / SHOT / FLING buttons", "TouchBtns")
+end
+do
+    local p = pages.visuals
+    section(p, "esp")
+    toggle(p, "enable esp", "ESP")
+    toggle(p, "box", "Box")
+    toggle(p, "name", "Name")
+    toggle(p, "role", "Role")
+    toggle(p, "distance", "Dist")
+    toggle(p, "health bar", "Health")
+    toggle(p, "tracer", "Tracer")
+    cycle(p, "tracer origin", "TracerFrom", {"bottom", "center"})
+    slider(p, "max distance", "MaxDist", 100, 1500, 50, function(v) return v .. "m" end)
+    toggle(p, "chams (highlight)", "Chams")
+    section(p, "world")
+    toggle(p, "fullbright", "Fullbright")
+    toggle(p, "lock time of day", "TimeLock")
+    slider(p, "time", "TimeVal", 0, 24, 1, function(v) return v .. ":00" end)
+    toggle(p, "snow", "Snow")
+end
+do
+    local p = pages.player
+    section(p, "movement")
+    toggle(p, "speed", "Speed")
+    slider(p, "walkspeed", "SpeedVal", 16, 200, 1)
+    toggle(p, "jump power", "Jump")
+    slider(p, "jump value", "JumpVal", 50, 250, 5)
+    toggle(p, "noclip", "Noclip")
+    toggle(p, "fly (thumbstick, look up/down)", "Fly", function(v) if not v then killFly() end end)
+    slider(p, "fly speed", "FlySpeed", 20, 200, 5, function(v) return v .. "/s" end)
+    section(p, "defense")
+    toggle(p, "anti fling", "AntiFling")
+    section(p, "fling (paused anti fling while it runs)")
+    button(p, "fling murderer", function() flingPlayer(pickByRole("Murderer")) end)
+    button(p, "fling sheriff", function() flingPlayer(pickByRole("Sheriff")) end)
+    button(p, "fling nearest", function() flingPlayer(nearestPlayer()) end)
+    section(p, "teleport")
+    button(p, "tp to map", tpToMap)
+    button(p, "tp to gun drop", tpToGunDrop)
+    button(p, "reset movement", function()
+        CFG.Speed, CFG.Jump, CFG.Noclip, CFG.Fly = false, false, false, false
+        CFG.SpeedVal, CFG.JumpVal = DEFAULTS.SpeedVal, DEFAULTS.JumpVal
+        killFly()
+        refreshAll()
+    end)
+end
+
+-- config / unload
+local FILE = "astra_client.json"
+local function saveConfig()
+    if not writefile then toast("writefile not supported") return end
+    local ok = pcall(function() writefile(FILE, HttpService:JSONEncode(CFG)) end)
+    toast(ok and "config saved" or "save failed")
+end
+local function loadConfig()
+    if not (readfile and isfile and isfile(FILE)) then toast("no config found") return end
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(FILE)) end)
+    if not ok or type(data) ~= "table" then toast("config corrupt") return end
+    for k, v in pairs(data) do
+        if CFG[k] ~= nil and typeof(v) == typeof(CFG[k]) then CFG[k] = v end
+    end
+    refreshAll()
+    toast("config loaded")
+end
+
+local unload
+do
+    local p = pages.misc
+    section(p, "music")
+    toggle(p, "last christmas", "MusicOn")
+    slider(p, "volume", "MusicVol", 0, 100, 1, function(v) return v .. "%" end)
+    textInput(p, "audio id", "MusicId")
+    section(p, "config")
+    button(p, "save config", saveConfig)
+    button(p, "load config", loadConfig)
+    button(p, "reset to defaults", function()
+        for k, v in pairs(DEFAULTS) do CFG[k] = v end
+        killFly()
+        refreshAll()
+        toast("defaults restored")
+    end)
+    section(p, "interface")
+    button(p, "notify test", function() toast("Astra client | new year active") end)
+    button(p, "unload script", function() unload() end)
+end
+
+-- ===== on-screen action buttons (touch) =====
+local aimBtn = circleBtn("AIM", UDim2.new(1, -84, 0.3, 0), 58)
+local shotBtn = circleBtn("SHOT", UDim2.new(1, -84, 0.3, 70), 58)
+tapDrag(aimBtn, function()
+    S.aimOn = not S.aimOn
+    if S.aimOn and not CFG.Aim then toast("turn on 'aimbot' in the game tab") end
+end)
+tapDrag(shotBtn, function() S.shoot(CFG.WallBang) end)
+local flmBtn = circleBtn("FLING\nMURD", UDim2.new(1, -152, 0.3, 0), 58)
+local flsBtn = circleBtn("FLING\nSHER", UDim2.new(1, -152, 0.3, 70), 58)
+tapDrag(flmBtn, function() flingPlayer(pickByRole("Murderer")) end)
+tapDrag(flsBtn, function() flingPlayer(pickByRole("Sheriff")) end)
+local touchBtns = {aimBtn, shotBtn, flmBtn, flsBtn}
+
+-- ===== input (pc extras: hold right mouse = aim, E = shoot, G = menu) =====
+keep(UIS.InputBegan:Connect(function(i, gp)
+    if not S.alive then return end
+    if i.UserInputType == Enum.UserInputType.MouseButton2 and not gp then S.aimHeld = true end
+    if gp then return end
+    if i.UserInputType == Enum.UserInputType.Keyboard then
+        if i.KeyCode == Enum.KeyCode.G then setMenu(not main.Visible)
+        elseif i.KeyCode == Enum.KeyCode.E then S.shoot(CFG.WallBang) end
+    end
+end))
+keep(UIS.InputEnded:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.MouseButton2 then S.aimHeld = false end
+end))
+
+-- ===== render =====
+local fovC = new("Frame", espGui, {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), BackgroundTransparency = 1,
+    BorderSizePixel = 0, Visible = false})
+new("UICorner", fovC, {CornerRadius = UDim.new(1, 0)})
+new("UIStroke", fovC, {Color = C.on, Thickness = 1.5, Transparency = 0.2})
+
+keep(RunService.RenderStepped:Connect(function()
+    if not S.alive then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local vp = cam.ViewportSize
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP then
+            local role = roleOf(plr)
+            local col = ROLECOL[role]
+            local ok, err = pcall(function()
+                updateChams(plr, col)
+                updateEsp(plr, cam, vp, role, col)
+            end)
+            if not ok then warn("[Astra esp] " .. tostring(err)) end
+        end
+    end
+    fovC.Size = UDim2.fromOffset(CFG.AimFov * 2, CFG.AimFov * 2)
+    fovC.Visible = CFG.Aim and CFG.ShowFov
+    for _, b in ipairs(touchBtns) do b.Visible = CFG.TouchBtns end
+    aimBtn.TextColor3 = S.aimOn and C.white or C.on
+    aimBtn.BackgroundColor3 = S.aimOn and C.on or C.card
+    snow.Visible = CFG.Snow
+end))
+
+-- the camera script runs at Camera priority; aim after it so it sticks
+RunService:BindToRenderStep("AstraAim", Enum.RenderPriority.Camera.Value + 1, function()
+    if not (S.alive and CFG.Aim and (S.aimOn or S.aimHeld)) then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local pos = findTarget(cam, cam.ViewportSize)
+    if pos then
+        local goal = CFrame.lookAt(cam.CFrame.Position, pos)
+        cam.CFrame = cam.CFrame:Lerp(goal, math.clamp(1 / CFG.AimSmooth, 0.02, 1))
+    end
+end)
+
+-- ===== watermark, snow, banner, music =====
+do
+    local wm = new("TextLabel", gui, {AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 6), Size = UDim2.fromOffset(300, 22),
+        BackgroundColor3 = Color3.fromRGB(160, 24, 44), BackgroundTransparency = 0.25, BorderSizePixel = 0,
+        Font = FONTB, TextSize = 12, TextColor3 = Color3.fromRGB(255, 235, 190), Text = "Astra client | new year", ZIndex = 30})
+    round(wm, 11)
+    local frames, last = 0, os.clock()
+    keep(RunService.RenderStepped:Connect(function() frames = frames + 1 end))
+    task.spawn(function()
+        while S.alive do
+            task.wait(0.5)
+            local now = os.clock()
+            local fps = math.floor(frames / math.max(now - last, 0.001) + 0.5)
+            frames, last = 0, now
+            wm.Text = string.format("Astra client | new year   %d fps   %d ms", fps, math.floor(getPing() * 1000 + 0.5))
+        end
+    end)
+
+    local banner = new("TextLabel", gui, {AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 34), Size = UDim2.fromOffset(280, 24),
+        BackgroundColor3 = Color3.fromRGB(150, 20, 38), BackgroundTransparency = 0.1, BorderSizePixel = 0,
+        Text = "*  HAPPY NEW YEAR 2027  *", Font = FONTB, TextSize = 13, TextColor3 = Color3.fromRGB(255, 235, 190), ZIndex = 31})
+    round(banner, 12)
+    task.delay(8, function()
+        if not banner.Parent then return end
+        tween(banner, 0.8, {BackgroundTransparency = 1, TextTransparency = 1})
+        task.wait(0.9)
+        if banner.Parent then banner:Destroy() end
+    end)
+
+    local flakes = {}
+    for i = 1, 28 do
+        local f = new("Frame", snow, {Size = UDim2.fromOffset(math.random(2, 4), math.random(2, 4)), BackgroundColor3 = C.white,
+            BackgroundTransparency = math.random(25, 60) / 100, BorderSizePixel = 0, ZIndex = 0})
+        round(f, 2)
+        flakes[i] = {f = f, x = math.random() * 100, y = math.random() * 100, spd = 0.5 + math.random() * 1.6,
+            drift = (math.random() - 0.5) * 0.5, ph = math.random() * 6.28}
+    end
+    keep(RunService.RenderStepped:Connect(function(dt)
+        if not CFG.Snow then return end
+        for _, k in ipairs(flakes) do
+            k.y = k.y + k.spd * dt * 5
+            k.x = k.x + k.drift * dt * 2
+            k.ph = k.ph + dt
+            if k.y > 102 then k.y = -2; k.x = math.random() * 100 end
+            if k.x > 101 then k.x = -1 elseif k.x < -1 then k.x = 101 end
+            k.f.Position = UDim2.new(k.x / 100, math.sin(k.ph * 2) * 6, k.y / 100, 0)
+        end
+    end))
+end
+
+local snd = new("Sound", SoundService, {Name = "astra_newyear_music", Looped = true,
+    Volume = math.clamp(CFG.MusicVol / 100, 0, 10), SoundId = "rbxassetid://" .. tostring(CFG.MusicId)})
+task.spawn(function()
+    local lastId = tostring(CFG.MusicId)
+    while S.alive do
+        task.wait(0.4)
+        local id = tostring(CFG.MusicId)
+        local clean = id:gsub("rbxassetid://", ""):gsub("%s", "")
+        if clean == "" then
+            lastId = id
+            if snd.IsPlaying then snd:Stop() end
+        elseif id ~= lastId then
+            lastId = id
+            snd.SoundId = "rbxassetid://" .. clean
+            if CFG.MusicOn then snd:Play() end
+        end
+        snd.Volume = math.clamp(CFG.MusicVol / 100, 0, 10)
+        if CFG.MusicOn then
+            if not snd.IsPlaying and clean ~= "" then snd:Play() end
+        elseif snd.IsPlaying then
+            snd:Stop()
+        end
+    end
+end)
+
+-- ===== unload =====
+unload = function()
+    S.alive = false
+    G.ASTRA_UNLOAD = nil
+    pcall(function() RunService:UnbindFromRenderStep("AstraAim") end)
+    for _, c in ipairs(CONNS) do pcall(function() c:Disconnect() end) end
+    for plr in pairs(esp) do removeEsp(plr) end
+    for _, h in pairs(chams) do pcall(function() h:Destroy() end) end
+    for k, v in pairs(S.mb) do
+        if typeof(v) == "RBXScriptConnection" then pcall(function() v:Disconnect() end)
+        elseif v == true and k.Parent then k.Enabled = true end
+    end
+    ghostSet(false)
+    killFly()
+    local c = LP.Character
+    local hum = c and c:FindFirstChildOfClass("Humanoid")
+    if hum then
+        if speedOn then hum.WalkSpeed = 16 end
+        if jumpOn then hum.JumpPower = 50 end
+    end
+    Lighting.Brightness, Lighting.ClockTime = lightOrig.Brightness, lightOrig.ClockTime
+    Lighting.GlobalShadows, Lighting.Ambient = lightOrig.GlobalShadows, lightOrig.Ambient
+    pcall(function() snd:Stop(); snd:Destroy() end)
+    pcall(function() blur:Destroy() end)
+    pcall(function() espGui:Destroy() end)
+    pcall(function() errGui:Destroy() end)
+    gui:Destroy()
+end
+G.ASTRA_UNLOAD = unload
+
+-- ===== start =====
+selectPage("game")
+refreshAll()
+setMenu(true)
+toast("Astra client loaded")
+task.delay(40, function()
+    -- the error box only matters at startup
+    if errGui and errGui.Parent and #errGui:GetChildren() == 0 then errGui:Destroy() end
+end)
