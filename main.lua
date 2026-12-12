@@ -38,6 +38,8 @@ local CFG = {
     Fly = false, FlySpeed = 60, AntiFling = false,
     BombAuto = false, BombName = "bomb", BombPing = true, BombLead = 0, BombForward = 0,
     BtnAim = false, BtnShot = false, BtnFling = false, BtnBomb = false,
+    AutoWallHop = false, WallHopPower = 55, WallHopDist = 2.2,
+    Aura = false, Trail = false, NameTag = false,
     MusicOn = false, MusicVol = 50, MusicId = "9038476117",
 }
 local DEFAULTS = {}
@@ -97,6 +99,18 @@ local RU = {
     ["config loaded"] = "конфиг загружен", ["defaults restored"] = "всё выключено",
     ["Astra client | new year active"] = "Astra client | уведомление работает",
     ["Astra client loaded"] = "Astra client загружен", ["turn on 'aimbot' first"] = "сначала включи аимбот",
+    ["cosmetics"] = "косметика",
+    ["aura (particles + glow, only you see it)"] = "аура (частицы и свечение, видно только тебе)",
+    ["trail (motion trail, only you see it)"] = "шлейф (след движения, видно только тебе)",
+    ["name tag (badge above your head, only you see it)"] = "бейдж над головой (видно только тебе)",
+    ["auto wallhop"] = "авто валлхоп",
+    ["auto wallhop (jump into a wall to climb it)"] = "авто валлхоп (прыжок в стену — подъём по ней)",
+    ["wallhop power"] = "сила валлхопа",
+    ["experimental: a Roblox wall-collision quirk, not an official MM2 move. tune the power if it feels off"] = "экспериментально: это особенность физики Roblox, а не функция MM2. подбери силу под себя",
+    ["took control of the target"] = "цель под контролем",
+    ["could not take control of the target (executor limitation)"] = "не удалось взять контроль над целью (ограничение экзекьютора)",
+    ["died right after teleporting (fall damage or anti-cheat?)"] = "умер сразу после телепорта (урон от падения или анти-чит?)",
+    ["no spawn point found, used the map center instead"] = "точка спавна не найдена, использован центр карты",
 }
 local function L(k)
     if CFG.Lang == "ru" then return RU[k] or k end
@@ -530,27 +544,75 @@ keep(RunService.Stepped:Connect(function()
     end
 end))
 
-local function tpTo(cf)
-    local c = LP.Character
-    local r = c and c:FindFirstChild("HumanoidRootPart")
-    if r then r.CFrame = cf end
+-- ===== auto wallhop: jump into a wall to climb it (unverified, a Roblox collision quirk, not an
+-- official MM2 move). While moving into a close vertical surface: jump every time you touch ground
+-- (chains the jump like bhop) and, while airborne against the wall, hold your upward speed at the
+-- power slider instead of letting gravity win, so repeated jumps climb instead of just bumping it. =====
+keep(RunService.Heartbeat:Connect(function()
+    if not (S.alive and CFG.AutoWallHop) then return end
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not (hum and root and hum.Health > 0) then return end
+    local move = hum.MoveDirection
+    if move.Magnitude < 0.1 then return end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {char}
+    local hit = workspace:Raycast(root.Position, move.Unit * CFG.WallHopDist, params)
+    if not (hit and math.abs(hit.Normal.Y) < 0.4) then return end
+    if hum.FloorMaterial ~= Enum.Material.Air then
+        hum.Jump = true
+    else
+        local v = root.AssemblyLinearVelocity
+        if v.Y < CFG.WallHopPower then
+            root.AssemblyLinearVelocity = Vector3.new(v.X, CFG.WallHopPower, v.Z)
+        end
+    end
+end))
+
+-- "tp to map" used to aim at the center of a guessed model's bounding box, which could be inside
+-- solid geometry or over a void and then kill you; it now aims at the real spawn point (or the map
+-- center as a fallback) and drops a ray to the actual floor instead of guessing a height.
+-- "tp to gun drop" is back to the plain, direct jump it always was.
+local function groundAt(x, z, fromY)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {LP.Character}
+    local result = workspace:Raycast(Vector3.new(x, fromY or 1500, z), Vector3.new(0, -3000, 0), params)
+    return result and result.Position or nil
+end
+
+local function tpTo(pos)
+    local char = LP.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if root then root.CFrame = CFrame.new(pos) end
 end
 local function tpToGunDrop()
     local drop = workspace:FindFirstChild("GunDrop", true)
     if not (drop and drop:IsA("BasePart")) then toast(L("no gun drop on the map")) return end
-    tpTo(drop.CFrame + Vector3.new(0, 4, 0))
+    tpTo(drop.Position + Vector3.new(0, 4, 0))
 end
 local function tpToMap()
-    local best, bestN = nil, 0
-    for _, m in ipairs(workspace:GetChildren()) do
-        if m:IsA("Model") and not Players:GetPlayerFromCharacter(m) and not m:FindFirstChildOfClass("Humanoid") then
-            local n = #m:GetDescendants()
-            if n > bestN then best, bestN = m, n end
+    local spawn = workspace:FindFirstChildWhichIsA("SpawnLocation", true)
+    local x, z = nil, nil
+    if spawn then
+        x, z = spawn.Position.X, spawn.Position.Z
+    else
+        local best, bestN = nil, 0
+        for _, m in ipairs(workspace:GetChildren()) do
+            if m:IsA("Model") and not Players:GetPlayerFromCharacter(m) and not m:FindFirstChildOfClass("Humanoid") then
+                local n = #m:GetDescendants()
+                if n > bestN then best, bestN = m, n end
+            end
         end
+        if not best then toast(L("map not found")) return end
+        local cf = best:GetBoundingBox()
+        x, z = cf.Position.X, cf.Position.Z
     end
-    if not best then toast(L("map not found")) return end
-    local cf, size = best:GetBoundingBox()
-    tpTo(CFrame.new(cf.Position + Vector3.new(0, size.Y / 2 + 5, 0)))
+    local ground = groundAt(x, z, 1500)
+    if not ground then toast(L("map not found")) return end
+    tpTo(ground + Vector3.new(0, 4, 0))
 end
 
 -- ===== fling: spin into the target, then go back home. anti fling / noclip / fly pause while it runs =====
@@ -578,35 +640,44 @@ local function pickByRole(role)
     end
     return nil
 end
+-- MM2 players do not physically collide with each other (that is why standing inside the target
+-- did nothing before): bumping your own hitbox into them cannot push them. The real way to move
+-- someone else's character is to take over the network ownership of their body for a moment and
+-- set their velocity directly. This needs SetNetworkOwner, which only an executor can call from a
+-- LocalScript; if yours blocks it, the function says so instead of pretending it worked.
 local function flingPlayer(plr)
     if S.flinging then toast(L("fling is already running")) return end
     if not (plr and plr.Character) then toast(L("no target for fling")) return end
-    local char = LP.Character
-    local r = char and char:FindFirstChild("HumanoidRootPart")
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    local tr = plr.Character:FindFirstChild("HumanoidRootPart")
-    if not (r and hum and hum.Health > 0 and tr) then toast(L("no target for fling")) return end
+    local tchar = plr.Character
+    local troot = tchar:FindFirstChild("HumanoidRootPart")
+    local thum = tchar:FindFirstChildOfClass("Humanoid")
+    if not (troot and thum and thum.Health > 0) then toast(L("no target for fling")) return end
+
+    local parts = {}
+    for _, d in ipairs(tchar:GetDescendants()) do
+        if d:IsA("BasePart") and not d.Anchored then table.insert(parts, d) end
+    end
+    local took = 0
+    for _, d in ipairs(parts) do
+        if pcall(function() d:SetNetworkOwner(LP) end) then took = took + 1 end
+    end
+    if took == 0 then
+        toast(L("could not take control of the target (executor limitation)"))
+        return
+    end
+
     S.flinging = true
     killFly()
-    ghostSet(false) -- anti fling makes other players non-collidable, the throw would never land
-    local home = r.CFrame
     toast(L("flinging") .. " " .. plr.Name)
     task.spawn(function()
         local t0 = os.clock()
-        while S.alive and os.clock() - t0 < 1.6 and tr.Parent and r.Parent and hum.Health > 0 do
-            r.CanCollide = true
-            r.CFrame = tr.CFrame
-            r.AssemblyAngularVelocity = Vector3.new(0, 5000, 0)
-            r.AssemblyLinearVelocity = Vector3.new(math.random(-150, 150), 450, math.random(-150, 150))
+        while S.alive and os.clock() - t0 < 1.3 and troot.Parent and thum.Health > 0 do
+            troot.AssemblyAngularVelocity = Vector3.new(math.random(-20, 20), 4500, math.random(-20, 20))
+            troot.AssemblyLinearVelocity = Vector3.new(math.random(-220, 220), 650, math.random(-220, 220))
             RunService.Heartbeat:Wait()
         end
-        for _ = 1, 2 do
-            if r.Parent then
-                r.AssemblyAngularVelocity = Vector3.zero
-                r.AssemblyLinearVelocity = Vector3.zero
-                r.CFrame = home
-            end
-            RunService.Heartbeat:Wait()
+        for _, d in ipairs(parts) do
+            pcall(function() d:SetNetworkOwnershipAuto() end)
         end
         S.flinging = false
     end)
@@ -781,6 +852,57 @@ local function updateChams(plr, col)
     end
     h.FillColor, h.OutlineColor = col, col
 end
+
+-- ===== cosmetics: purely visual, only you see them (particles/trails/billboards never replicate
+-- to other clients from a LocalScript). rebuilt on toggle and whenever your character respawns. =====
+local cosmetic = {char = nil, objs = {}}
+local function clearCosmetics()
+    for _, o in ipairs(cosmetic.objs) do pcall(function() o:Destroy() end) end
+    cosmetic.objs, cosmetic.char = {}, nil
+end
+local function buildCosmetics(char)
+    clearCosmetics()
+    if not (CFG.Aura or CFG.Trail or CFG.NameTag) then return end
+    cosmetic.char = char
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local head = char:FindFirstChild("Head")
+    if CFG.Aura and hrp then
+        local a = new("Attachment", hrp, {Position = Vector3.new(0, -1.4, 0)})
+        local e = new("ParticleEmitter", a, {
+            Texture = "rbxasset://textures/particles/sparkles_main.dds", Rate = 24,
+            Lifetime = NumberRange.new(0.6, 1.1), Speed = NumberRange.new(0.4, 1.2),
+            SpreadAngle = Vector2.new(180, 180), LightEmission = 0.8,
+            Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 0.35), NumberSequenceKeypoint.new(1, 0)}),
+            Color = ColorSequence.new(C.accent, C.accent2),
+        })
+        local l = new("PointLight", hrp, {Color = C.accent2, Brightness = 1.4, Range = 9, Shadows = false})
+        table.insert(cosmetic.objs, a); table.insert(cosmetic.objs, l)
+    end
+    if CFG.Trail and hrp then
+        local a1 = new("Attachment", hrp, {Position = Vector3.new(0, 1, 0)})
+        local a2 = new("Attachment", hrp, {Position = Vector3.new(0, -1, 0)})
+        local tr = new("Trail", hrp, {
+            Attachment0 = a1, Attachment1 = a2, Lifetime = 0.5, MinLength = 0,
+            Color = ColorSequence.new(C.accent, C.accent2),
+            Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 0.2), NumberSequenceKeypoint.new(1, 1)}),
+        })
+        table.insert(cosmetic.objs, a1); table.insert(cosmetic.objs, a2); table.insert(cosmetic.objs, tr)
+    end
+    if CFG.NameTag and head then
+        local bb = new("BillboardGui", head, {Size = UDim2.fromOffset(120, 28), StudsOffset = Vector3.new(0, 1, 0), AlwaysOnTop = true})
+        local lbl = new("TextLabel", bb, {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Font = FONTB,
+            TextSize = 16, TextColor3 = C.white, Text = "\xe2\x9c\xa6 Astra \xe2\x9c\xa6", TextStrokeTransparency = 0.4})
+        grad(lbl, C.accent, C.accent2, 0)
+        table.insert(cosmetic.objs, bb)
+    end
+end
+local function refreshCosmetics()
+    if LP.Character then buildCosmetics(LP.Character) end
+end
+keep(LP.CharacterAdded:Connect(function(char)
+    task.wait(0.3)
+    if CFG.Aura or CFG.Trail or CFG.NameTag then buildCosmetics(char) end
+end))
 
 -- ===== main gui (dark glass) =====
 local gui = new("ScreenGui", nil, {Name = "astra_client", ResetOnSpawn = false, IgnoreGuiInset = true,
@@ -1156,6 +1278,10 @@ do
     toggle(p, "snow", "Snow")
     toggle(p, "watermark (fps / ping)", "Watermark")
     toggle(p, "new year banner", "Banner")
+    section(p, "cosmetics")
+    toggle(p, "aura (particles + glow, only you see it)", "Aura", refreshCosmetics)
+    toggle(p, "trail (motion trail, only you see it)", "Trail", refreshCosmetics)
+    toggle(p, "name tag (badge above your head, only you see it)", "NameTag", refreshCosmetics)
 end
 do
     local p = pages.player
@@ -1167,6 +1293,10 @@ do
     toggle(p, "noclip", "Noclip")
     toggle(p, "fly (thumbstick, look up/down)", "Fly", function(v) if not v then killFly() end end)
     slider(p, "fly speed", "FlySpeed", 20, 200, 5, function(v) return v .. "/s" end)
+    section(p, "auto wallhop")
+    toggle(p, "auto wallhop (jump into a wall to climb it)", "AutoWallHop")
+    slider(p, "wallhop power", "WallHopPower", 20, 120, 5, function(v) return v .. "/s" end)
+    info(p, "experimental: a Roblox wall-collision quirk, not an official MM2 move. tune the power if it feels off", 36)
     section(p, "bomb jump")
     toggle(p, "auto: bomb jump when you jump holding a bomb", "BombAuto")
     button(p, "bomb jump now (jump, drop, jump again)", function() bombJump(true, false) end, true)
@@ -1416,6 +1546,7 @@ unload = function()
     end
     ghostSet(false)
     killFly()
+    pcall(clearCosmetics)
     local c = LP.Character
     local hum = c and c:FindFirstChildOfClass("Humanoid")
     if hum then
